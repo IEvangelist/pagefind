@@ -1,0 +1,189 @@
+name: Profile Pagefind indexing
+run-name: Profile indexing (${{ inputs.aspire_run_id || 'smoke corpus' }}) at ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_sha:
+        description: Full baseline commit SHA (the dispatch ref is the candidate)
+        default: '189c45f2c8544937d685aad71b0a5f3020f34f97'
+        type: string
+      aspire_run_id:
+        description: Aspire CI run ID with an unexpired frontend-dist artifact (blank uses a smoke corpus)
+        type: string
+      rayon_threads:
+        description: Rayon worker limit (0 uses the default)
+        default: '0'
+        type: string
+      callgrind:
+        description: Capture Callgrind profiles for both binaries (slower, separate from timings)
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.repository == 'IEvangelist/pagefind'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate inputs and describe the run
+        env:
+          BASELINE: ${{ inputs.baseline_sha }}
+          ASPIRE_RUN: ${{ inputs.aspire_run_id }}
+          THREADS: ${{ inputs.rayon_threads }}
+        run: |
+          [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$ASPIRE_RUN" || "$ASPIRE_RUN" =~ ^[0-9]+$ ]]
+          [[ "$THREADS" =~ ^(0|[1-9][0-9]?)$ ]]
+          mkdir -p "$RUNNER_TEMP/results" "$RUNNER_TEMP/corpus"
+          {
+            echo "Baseline: \`$BASELINE\` · Candidate: \`$GITHUB_SHA\`"
+            echo "Runner CPUs: $(nproc) · Rayon limit: $THREADS (0 = default)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Checkout baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_sha }}
+          path: baseline
+          persist-credentials: false
+
+      - name: Fetch Aspire corpus
+        if: inputs.aspire_run_id != ''
+        env:
+          ASPIRE_RUN: ${{ inputs.aspire_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$ASPIRE_RUN" --repo microsoft/aspire.dev \
+            --name frontend-dist --dir "$RUNNER_TEMP/corpus"
+          if [[ -d "$RUNNER_TEMP/corpus/pagefind" ]]; then
+            mv "$RUNNER_TEMP/corpus/pagefind" "$RUNNER_TEMP/prebuilt-search"
+          fi
+          echo "Corpus: [Aspire run $ASPIRE_RUN](https://github.com/microsoft/aspire.dev/actions/runs/$ASPIRE_RUN)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate smoke corpus
+        if: inputs.aspire_run_id == ''
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "corpus"
+          for number in range(500):
+              page = root / str(number)
+              page.mkdir()
+              (page / "index.html").write_text(
+                  f'<!doctype html><html lang="en"><title>Guide {number}</title>'
+                  f'<body><nav>Navigation</nav><main data-pagefind-body>'
+                  f'<h1>Guide {number}</h1>'
+                  + '<h2>Getting started</h2><p>Configure a service and connect the database.</p>' * 20
+                  + '</main></body></html>',
+                  encoding="utf-8",
+              )
+          PY
+          echo "Corpus: synthetic smoke corpus (not an Aspire performance result)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown
+          rustup toolchain install beta
+          rustup default beta
+          { rustc -Vv; rustc +nightly -Vv; node --version; npm --version; } > "$RUNNER_TEMP/results/toolchains.txt"
+
+      - name: Set up wasm-pack
+        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+        with:
+          version: v0.14.0
+
+      - name: Build both binaries
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+          CARGO_PROFILE_RELEASE_DEBUG: '1'
+        run: |
+          for variant in baseline candidate; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$variant"
+            pushd "$variant"
+            (cd pagefind_web && ./local_build.sh)
+            (cd pagefind_web_js && npm ci && npm run build-coupled)
+            for ui in default modular component; do
+              (cd "pagefind_ui/$ui" && npm ci && npm run build)
+            done
+            (cd pagefind_playground && npm ci && npm run build)
+            cargo build --locked --release --features extended
+            cp "$CARGO_TARGET_DIR/release/pagefind" "$RUNNER_TEMP/pagefind-$variant"
+            popd
+          done
+
+      - name: Benchmark indexing
+        env:
+          THREADS: ${{ inputs.rayon_threads }}
+        run: |
+          cd "$RUNNER_TEMP"
+          pages=$(find corpus -type f -name '*.html' -printf '.' | wc -c)
+          if (( pages == 0 )); then
+            echo "::error::The corpus contains no HTML files"
+            exit 1
+          fi
+          if [[ "$THREADS" != 0 ]]; then export RAYON_NUM_THREADS="$THREADS"; fi
+          printf '\nHTML files: %s\n' "$pages" >> "$GITHUB_STEP_SUMMARY"
+          echo 'variant,trial,wall_s,user_s,system_s,peak_rss_kib' > results/timing.csv
+          for variant in baseline candidate; do
+            "./pagefind-$variant" --site corpus --output-path "$RUNNER_TEMP/out-$variant-warmup" \
+              > "results/$variant-warmup.log" 2>&1
+          done
+          for trial in 1 2 3 4; do
+            variants=(baseline candidate)
+            if (( trial % 2 == 0 )); then variants=(candidate baseline); fi
+            for variant in "${variants[@]}"; do
+              /usr/bin/time -a -o results/timing.csv -f "$variant,$trial,%e,%U,%S,%M" \
+                "./pagefind-$variant" --site corpus \
+                --output-path "$RUNNER_TEMP/out-$variant-$trial" > "results/$variant-$trial.log" 2>&1
+            done
+          done
+          {
+            printf '\n```csv\n'
+            cat results/timing.csv
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Profile both binaries with Callgrind
+        if: inputs.callgrind
+        env:
+          THREADS: ${{ inputs.rayon_threads }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends valgrind
+          cd "$RUNNER_TEMP"
+          if [[ "$THREADS" != 0 ]]; then export RAYON_NUM_THREADS="$THREADS"; fi
+          for variant in baseline candidate; do
+            valgrind --tool=callgrind --callgrind-out-file="results/callgrind.$variant" \
+              "./pagefind-$variant" --site corpus --output-path "$RUNNER_TEMP/profile-$variant" \
+              > "results/$variant-profile.log" 2>&1
+            callgrind_annotate --inclusive=yes "results/callgrind.$variant" > "results/$variant-hotspots.txt"
+          done
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pagefind-indexing-results
+          path: ${{ runner.temp }}/results
+          retention-days: 14
