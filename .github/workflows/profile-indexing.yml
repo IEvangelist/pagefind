@@ -16,7 +16,7 @@ on:
         default: '0'
         type: string
       callgrind:
-        description: Capture Callgrind profiles for both binaries (slower, separate from timings)
+        description: Profile both binaries with Callgrind on up to 600 HTML files
         default: false
         type: boolean
 
@@ -173,12 +173,33 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends valgrind
           cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import os
+          import random
+          from pathlib import Path
+
+          corpus = Path("corpus")
+          sample = Path("profile-corpus")
+          pages = sorted(path.relative_to(corpus) for path in corpus.rglob("*.html") if path.is_file())
+          if len(pages) > 600:
+              pages = sorted(random.Random(0).sample(pages, 600))
+          for page in pages:
+              destination = sample / page
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              os.link(corpus / page, destination)
+          Path("results/profile-corpus.txt").write_text(
+              "\n".join(page.as_posix() for page in pages) + "\n", encoding="utf-8"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"\nCallgrind corpus: {len(pages)} HTML files (timings use the full corpus).\n")
+          PY
           if [[ "$THREADS" != 0 ]]; then export RAYON_NUM_THREADS="$THREADS"; fi
           for variant in baseline candidate; do
-            valgrind --tool=callgrind --callgrind-out-file="results/callgrind.$variant" \
-              "./pagefind-$variant" --site corpus --output-path "$RUNNER_TEMP/profile-$variant" \
+            timeout --kill-after=30s 12m valgrind --tool=callgrind \
+              --callgrind-out-file="results/callgrind.$variant" \
+              "./pagefind-$variant" --site profile-corpus --output-path "$RUNNER_TEMP/profile-$variant" \
               > "results/$variant-profile.log" 2>&1
-            callgrind_annotate --inclusive=yes "results/callgrind.$variant" > "results/$variant-hotspots.txt"
+            callgrind_annotate --inclusive=no "results/callgrind.$variant" > "results/$variant-hotspots.txt"
           done
 
       - name: Upload benchmark results
