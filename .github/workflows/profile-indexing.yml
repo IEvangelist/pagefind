@@ -258,6 +258,22 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check both binaries write the same index for the sample
+        if: inputs.html_only
+        run: |
+          cd "$RUNNER_TEMP"
+          for variant in baseline candidate; do
+            "./pagefind-$variant" --site profile-corpus --output-path "sample-index-$variant" \
+              > "results/$variant-sample-index.log" 2>&1
+          done
+          if diff -rq sample-index-baseline sample-index-candidate > results/sample-index-diff.txt; then
+            echo "Sample index output: identical" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Baseline and candidate wrote different index files for the sample"
+            cat results/sample-index-diff.txt
+            exit 1
+          fi
+
       - name: Profile both binaries with Callgrind
         if: inputs.callgrind
         env:
