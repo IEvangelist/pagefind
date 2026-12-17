@@ -258,19 +258,25 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check both binaries write the same index for the sample
-        if: inputs.html_only
+      - name: Verify the candidate writes a byte-identical index
         run: |
           cd "$RUNNER_TEMP"
-          for variant in baseline candidate; do
-            "./pagefind-$variant" --site profile-corpus --output-path "sample-index-$variant" \
-              > "results/$variant-sample-index.log" 2>&1
+          for run in baseline-a baseline-b candidate; do
+            "./pagefind-${run%-*}" --site corpus --output-path "index-$run" > "results/index-$run.log" 2>&1
+            (cd "index-$run" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "results/index-$run.sha256"
           done
-          if diff -rq sample-index-baseline sample-index-candidate > results/sample-index-diff.txt; then
-            echo "Sample index output: identical" >> "$GITHUB_STEP_SUMMARY"
+          files=$(wc -l < results/index-baseline-a.sha256)
+          if ! diff -r index-baseline-a index-baseline-b > results/index-determinism-diff.txt; then
+            echo "::error::Two baseline runs wrote different indexes, so the output is not deterministic and can't be compared"
+            head -n 50 results/index-determinism-diff.txt
+            exit 1
+          fi
+          if diff -r index-baseline-a index-candidate > results/index-diff.txt; then
+            echo "Full index: candidate is byte-identical to baseline ($files files; two baseline runs also identical)" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::Baseline and candidate wrote different index files for the sample"
-            cat results/sample-index-diff.txt
+            echo "::error::Candidate index differs from baseline"
+            head -n 50 results/index-diff.txt
+            echo "Full index: **DIFFERS** from baseline (see index-diff.txt)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
