@@ -65,30 +65,21 @@ jobs:
           path: baseline
           persist-credentials: false
 
-      - name: Restore baseline binary
+      - name: Restore baseline binary and web assets
         id: baseline-bin
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/pagefind-baseline
-          key: profile-bin-v1-${{ inputs.baseline_sha }}
+          path: |
+            ${{ runner.temp }}/pagefind-baseline
+            baseline/pagefind/vendor
+          key: profile-bin-v2-${{ inputs.baseline_sha }}
 
       - name: Restore candidate binary
         id: candidate-bin
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/pagefind-candidate
-          key: profile-bin-v1-${{ github.sha }}
-
-      # The WASM and UI bundles are the slowest part of the build and rarely change
-      # while iterating on indexing, so reuse them when their sources are unchanged.
-      - name: Restore candidate web assets
-        if: steps.candidate-bin.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            candidate/pagefind/vendor
-            candidate/pagefind_playground/output/playground
-          key: profile-assets-v1-${{ hashFiles('candidate/pagefind_web/**', 'candidate/pagefind_web_js/**', 'candidate/pagefind_ui/**', 'candidate/pagefind_playground/**', 'candidate/pagefind_stem/**') }}
+          key: profile-bin-v2-${{ github.sha }}-${{ inputs.baseline_sha }}
 
       - name: Fetch Aspire corpus
         if: inputs.aspire_run_id != ''
@@ -157,9 +148,24 @@ jobs:
               continue
             fi
             export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$variant"
+            # The WASM build isn't byte-reproducible, and Pagefind copies these embedded files into
+            # every index. When the web sources match, embed the baseline's exact bytes so the
+            # byte-for-byte comparison isolates the indexer.
+            if [[ "$variant" == candidate ]]; then
+              web_sources=(pagefind_web pagefind_web_js pagefind_ui pagefind_playground pagefind_stem)
+              baseline_tree=$(cd baseline && for d in "${web_sources[@]}"; do git rev-parse "HEAD:$d"; done)
+              candidate_tree=$(cd candidate && for d in "${web_sources[@]}"; do git rev-parse "HEAD:$d"; done)
+              if [[ "$baseline_tree" == "$candidate_tree" ]]; then
+                rm -rf candidate/pagefind/vendor
+                cp -a baseline/pagefind/vendor candidate/pagefind/vendor
+                echo "Web assets: candidate embeds the baseline's exact bytes (sources unchanged)" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "Web assets: sources changed, so the candidate builds its own" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
             pushd "$variant"
             if compgen -G 'pagefind/vendor/wasm/*' > /dev/null; then
-              echo "Reusing cached $variant web assets"
+              echo "Reusing $variant web assets"
             else
               (cd pagefind_web && ./local_build.sh)
               (cd pagefind_web_js && npm ci && npm run build-coupled)
