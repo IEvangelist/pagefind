@@ -127,7 +127,8 @@ jobs:
               (cd "pagefind_ui/$ui" && npm ci && npm run build)
             done
             (cd pagefind_playground && npm ci && npm run build)
-            cargo build --locked --release --features extended
+            cargo build --release --features extended
+            cp Cargo.lock "$RUNNER_TEMP/results/$variant-Cargo.lock"
             cp "$CARGO_TARGET_DIR/release/pagefind" "$RUNNER_TEMP/pagefind-$variant"
             popd
           done
